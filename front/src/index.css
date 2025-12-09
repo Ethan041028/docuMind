@@ -1,0 +1,9 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* On ajoute un fond gris clair par défaut pour toute l'app */
+body {
+  background-color: #f3f4f6;
+  color: #1f2937;
+}
