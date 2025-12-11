@@ -7,6 +7,8 @@ import { DocumentCard } from './components/DocumentCard';
 import { DocumentPanel } from './components/DocumentPanel';
 import { DocumentService, type Document, type UploadResponse, type AiFilter } from './services/document.service';
 import { SettingsPanel } from './components/SettingsPanel';
+import { ValidationModal } from './components/ValidationModal'; // <--- NOUVEAU
+import { PresetService, type Preset } from './services/preset.service';
 
 function App() {
   // --- ÉTATS GLOBAUX ---
@@ -16,6 +18,8 @@ function App() {
   const [documents, setDocuments] = useState<Document[]>([]);
   const [selectedDoc, setSelectedDoc] = useState<Document | null>(null);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [presets, setPresets] = useState<Preset[]>([]);
+  const [selectedPresetId, setSelectedPresetId] = useState<string>('');
   
   // --- ÉTATS RECHERCHE & NAVIGATION ---
   const [searchTerm, setSearchTerm] = useState('');
@@ -23,10 +27,18 @@ function App() {
   const [isSearchingAi, setIsSearchingAi] = useState(false);
   const [activeTab, setActiveTab] = useState<string>('all'); 
 
+  // --- ÉTAT VALIDATION (LE SAS) ---
+  const [validationData, setValidationData] = useState<UploadResponse | null>(null);
+
   // --- CHARGEMENT INITIAL ---
   useEffect(() => {
     loadDocuments();
+    loadPresets();
   }, []);
+
+  const loadPresets = async () => {
+    try { setPresets(await PresetService.getAll()); } catch(e) {}
+};
 
   const loadDocuments = async () => {
     try {
@@ -45,20 +57,22 @@ function App() {
     }
   };
 
-  const handleUpload = async () => {
+const handleUpload = async () => {
     if (!file) return;
     setLoading(true);
     try {
-      const data = await DocumentService.upload(file);
-      setResult(data);
-      setFile(null);
-      await loadDocuments(); 
-      setActiveTab('all');
-    } catch (error) {
-      alert("Erreur upload");
-    } finally {
-      setLoading(false);
-    }
+        // NOTE: Il faut modifier DocumentService.upload pour accepter le 2eme argument (voir plus bas)
+        const data = await DocumentService.upload(file, selectedPresetId);
+        setValidationData(data);
+        setFile(null);
+    } catch (error) { alert("Erreur"); } finally { setLoading(false); }
+};
+
+  // NOUVEAU : Appelé quand la modale se ferme après validation
+  const handleValidationComplete = async () => {
+    setValidationData(null); // On ferme la modale
+    await loadDocuments();   // On rafraîchit la liste (le doc est maintenant validé)
+    setActiveTab('all');     // On revient sur la vue globale
   };
 
   const handleDeleteDocument = async (id: string) => {
@@ -71,7 +85,6 @@ function App() {
 
   // --- GESTION RECHERCHE IA (Le Cerveau) ---
   const handleSearchSubmit = async (e: React.KeyboardEvent) => {
-    // Déclenchement sur Entrée si texte suffisant
     if (e.key === 'Enter' && searchTerm.trim().length > 0) {
       setIsSearchingAi(true);
       try {
@@ -86,59 +99,44 @@ function App() {
     }
   };
 
-  // Reset automatique si on vide la barre
   useEffect(() => {
     if (searchTerm === '') setAiFilters(null);
   }, [searchTerm]);
 
-  // --- LOGIQUE DE FILTRAGE (Le Moteur) ---
+  // --- LOGIQUE DE FILTRAGE ---
   const categories = Array.from(new Set(documents.map(d => d.category || 'Non classé')));
 
   const filteredDocuments = documents.filter(doc => {
-    // MODE 1 : FILTRAGE PAR IA
     if (aiFilters) {
         let matches = true;
-
-        // 1. Filtre Catégorie (Souple)
         if (aiFilters.category) {
             if (!doc.category || !doc.category.toLowerCase().includes(aiFilters.category.toLowerCase())) {
-               // On laisse passer si c'est ambigu, sinon on pourrait décommenter :
-               // matches = false; 
+               // matches = false; // (Optionnel: strict ou souple)
             }
         }
-
-        // 2. Filtre Dates (Robuste - Gère les heures)
         const docDate = new Date(doc.created_at);
-        
         if (aiFilters.startDate) {
             const start = new Date(aiFilters.startDate);
-            start.setHours(0, 0, 0, 0); // Début de journée
+            start.setHours(0, 0, 0, 0);
             if (docDate < start) matches = false;
         }
-
         if (aiFilters.endDate) {
             const end = new Date(aiFilters.endDate);
-            end.setHours(23, 59, 59, 999); // Fin de journée
+            end.setHours(23, 59, 59, 999);
             if (docDate > end) matches = false;
         }
-
-        // 3. Filtre Mots-clés Synonymes (La nouveauté)
         if (aiFilters.possibleKeywords && aiFilters.possibleKeywords.length > 0) {
-             // On vérifie si AU MOINS UN synonyme match
              const hasMatch = aiFilters.possibleKeywords.some((kw: string) => {
                  const searchIn = kw.toLowerCase();
                  return doc.original_filename.toLowerCase().includes(searchIn) ||
                         (doc.summary && doc.summary.toLowerCase().includes(searchIn)) ||
                         (doc.category && doc.category.toLowerCase().includes(searchIn));
              });
-
              if (!hasMatch) matches = false;
         }
-
         return matches;
     }
 
-    // MODE 2 : FILTRAGE CLASSIQUE (Onglet + Texte)
     const matchesTab = activeTab === 'all' || (doc.category || 'Non classé') === activeTab;
     const matchesSearch = doc.original_filename.toLowerCase().includes(searchTerm.toLowerCase()) ||
                           (doc.summary && doc.summary.toLowerCase().includes(searchTerm.toLowerCase()));
@@ -150,7 +148,7 @@ function App() {
   return (
     <div className="flex h-screen bg-slate-50 font-sans text-slate-900 overflow-hidden">
       
-      {/* 1. SIDEBAR (Navigation) */}
+      {/* 1. SIDEBAR */}
       <aside className="w-64 bg-white border-r border-slate-200 flex flex-col hidden md:flex">
         <div className="h-16 flex items-center px-6 border-b border-slate-100">
           <div className="bg-blue-600 text-white p-1.5 rounded-lg mr-2 shadow-sm">
@@ -195,7 +193,7 @@ function App() {
 
         <div className="mt-auto p-4 border-t border-slate-100">
           <button 
-            onClick={() => setIsSettingsOpen(true)} // <--- CLIC ICI
+            onClick={() => setIsSettingsOpen(true)}
             className="flex items-center gap-3 text-sm text-slate-500 hover:text-slate-800 transition-colors w-full"
           >
             <Settings size={18} /> Paramètres IA
@@ -206,7 +204,7 @@ function App() {
       {/* 2. ZONE PRINCIPALE */}
       <main className="flex-1 flex flex-col h-screen overflow-hidden relative">
         
-        {/* HEADER avec Recherche IA */}
+        {/* HEADER */}
         <header className="h-16 bg-white border-b border-slate-200 flex items-center justify-between px-6 shrink-0 gap-6">
           <div className="flex items-center gap-4 flex-1">
             <button className="md:hidden text-slate-500"><Menu /></button>
@@ -253,10 +251,23 @@ function App() {
         {/* CONTENU */}
         <div className="flex-1 overflow-y-auto p-6 md:p-8 scroll-smooth">
           <div className="max-w-7xl mx-auto space-y-8">
+
+            <div className="flex justify-center mb-4">
+              <select 
+                  value={selectedPresetId} 
+                  onChange={(e) => setSelectedPresetId(e.target.value)}
+                  className="bg-white border border-slate-300 text-slate-700 text-sm rounded-full px-4 py-2 shadow-sm focus:ring-2 focus:ring-blue-500 outline-none"
+              >
+                  <option value="">✨ IA Générale (Mode Auto)</option>
+                  {presets.map(p => (
+                      <option key={p.id} value={p.id}>📂 {p.name}</option>
+                  ))}
+              </select>
+            </div>
             
             {/* ZONE D'UPLOAD */}
             <section className="bg-white rounded-2xl border border-dashed border-slate-300 p-6 flex flex-col items-center justify-center text-center hover:border-blue-400 transition-colors group shadow-sm">
-              {!result && !loading ? (
+              {!loading ? (
                 <>
                   <input type="file" id="upload" className="hidden" onChange={handleFileChange} accept=".pdf, .docx, .txt, .jpg, .jpeg, .png, .webp" />
                   <label htmlFor="upload" className="cursor-pointer w-full h-full flex flex-col items-center gap-3">
@@ -282,18 +293,9 @@ function App() {
                 </>
               ) : (
                 <div className="py-2">
-                  {loading && (
-                    <div className="flex items-center gap-2 text-blue-600 font-medium">
-                      <Loader2 className="animate-spin" /> Analyse intelligente en cours...
-                    </div>
-                  )}
-                  {result && (
-                    <div className="text-green-600 flex items-center gap-2 font-medium animate-in fade-in">
-                      <CheckCircle size={18} /> 
-                      <span className="text-sm">Classé dans : <b>{result.ai_analysis.category}</b></span>
-                      <button onClick={() => setResult(null)} className="ml-2 text-xs underline text-slate-400">OK</button>
-                    </div>
-                  )}
+                  <div className="flex items-center gap-2 text-blue-600 font-medium">
+                    <Loader2 className="animate-spin" /> Analyse intelligente en cours...
+                  </div>
                 </div>
               )}
             </section>
@@ -308,7 +310,6 @@ function App() {
                   
                   <h3 className="text-lg font-semibold text-slate-700">Aucun résultat trouvé</h3>
                   
-                  {/* RAPPORT DE RECHERCHE IA (Visible uniquement si IA active) */}
                   {aiFilters ? (
                     <div className="max-w-md mx-auto mt-4 bg-white border border-blue-100 p-5 rounded-xl text-sm text-slate-600 shadow-sm animate-in slide-in-from-bottom-2">
                       <p className="font-bold flex items-center justify-center gap-2 mb-3 text-blue-700">
@@ -363,11 +364,24 @@ function App() {
         onDelete={handleDeleteDocument}
       />
 
-      {/* LE NOUVEAU PANNEAU */}
+      {/* Panneau Paramètres */}
       <SettingsPanel 
         isOpen={isSettingsOpen} 
         onClose={() => setIsSettingsOpen(false)} 
+        onPresetsChange={loadPresets}
       />
+
+      {/* 🚀 MODALE DE VALIDATION (Le SAS) */}
+      {validationData && (
+        <ValidationModal 
+            data={validationData}
+            // On passe la liste des catégories actuelles
+            existingFolders={categories} 
+            onClose={() => setValidationData(null)}
+            onValidate={handleValidationComplete}
+        />
+      )}
+
     </div>
   );
 }

@@ -26,6 +26,8 @@ export const getDocuments = async (req: Request, res: Response) => {
 // POST /api/documents
 export const uploadDocument = async (req: Request, res: Response): Promise<void> => {
     try {
+        const { presetId } = req.body;
+        
         if (!req.file) {
             res.status(400).json({ error: 'Aucun fichier fourni' });
             return;
@@ -76,7 +78,8 @@ export const uploadDocument = async (req: Request, res: Response): Promise<void>
             // B. Si c'est du TEXTE (PDF/Word) : On utilise Gemini Text
             else if (rawText) {
                 const textToAnalyze = rawText.substring(0, 30000);
-                aiData = await analyzeDocumentText(textToAnalyze);
+                // ON PASSE LE PRESET ID A LA FONCTION
+                aiData = await analyzeDocumentText(textToAnalyze, presetId);
             } 
             else {
                 console.log("⚠️ Format non supporté pour l'IA :", req.file.mimetype);
@@ -207,5 +210,23 @@ export const searchDocumentsSmart = async (req: Request, res: Response) => {
         res.json(filters);
     } catch (error) {
         res.status(500).json({ error: "Erreur analyse recherche" });
+    }
+};
+
+// PATCH /api/documents/:id
+export const updateDocumentCategory = async (req: Request, res: Response) => {
+    const { id } = req.params;
+    const { category } = req.body;
+
+    try {
+        // Mise à jour de la table d'analyse
+        await db.query(
+            'UPDATE document_analysis SET category = $1 WHERE document_id = $2',
+            [category, id]
+        );
+        res.json({ success: true });
+    } catch (error) {
+        console.error("Erreur update doc:", error);
+        res.status(500).json({ error: "Impossible de mettre à jour la catégorie" });
     }
 };
