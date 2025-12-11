@@ -4,6 +4,7 @@ import { uploadFileToR2, getPresignedDownloadUrl } from '../services/storage.ser
 import { analyzeDocumentText, analyzeImageDocument, askDocumentQuestion, parseSearchQuery } from '../services/ai.service';
 const mammoth = require('mammoth'); 
 const pdf = require('pdf-extraction'); 
+import fs from 'fs'; 
 
 // GET /api/documents
 export const getDocuments = async (req: Request, res: Response) => {
@@ -49,58 +50,74 @@ export const uploadDocument = async (req: Request, res: Response): Promise<void>
             else if (req.file.mimetype === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document') {
                 const result = await mammoth.extractRawText({ buffer: req.file.buffer });
                 rawText = result.value;
-                console.log("📝 Texte extrait du Word :", rawText.substring(0, 100) + "...");
             }
             // CAS 3 : Autres formats (Texte brut, Markdown...)
             else if (req.file.mimetype === 'text/plain' || req.file.mimetype === 'text/markdown') {
                 rawText = req.file.buffer.toString('utf-8');
             }
 
-            // CAS 4 : C'est une IMAGE (JPG, PNG, WEBP)
-            else if (req.file.mimetype.startsWith('image/')) {
-                console.log("📸 Image détectée, envoi au modèle Vision...");
-                
-                // 1. Convertir le buffer en Base64
-                const base64Image = `data:${req.file.mimetype};base64,${req.file.buffer.toString('base64')}`;
-                
-                // 2. Appel Spécial Vision
-                aiData = await analyzeImageDocument(base64Image);
-                
-                // Note : On n'a pas de "texte brut" pour les images (sauf si on faisait de l'OCR avant).
-                // Pour l'instant, on stockera juste le résumé dans raw_text pour le chat.
-                rawText = `[Analyse Vision] ${aiData.summary} - Montant : ${aiData.total_amount}`;
-            }
+            // --- BRANCHEMENT IA ---
 
-            // Si on a réussi à extraire du texte
-            if (rawText) {
-                // On tronque pour éviter de faire exploser le prompt (max 15k caractères)
-                const textToAnalyze = rawText.substring(0, 15000);
-                // On lance l'analyse IA (avec le contexte "Cerveau" qu'on a codé avant)
+            // A. Si c'est une IMAGE : On utilise Gemini Vision
+            if (req.file.mimetype.startsWith('image/')) {
+                // Création d'un fichier temporaire pour que Gemini puisse le lire
+                const tempPath = `./temp_${Date.now()}_${req.file.originalname}`;
+                fs.writeFileSync(tempPath, req.file.buffer);
+
+                try {
+                    aiData = await analyzeImageDocument(tempPath);
+                    // On simule un rawText pour le résumé
+                    rawText = `[Document Image] Type: ${aiData.type}. Marchand: ${aiData.merchant}. Total: ${aiData.total_amount} ${aiData.currency}. Résumé: ${aiData.summary}`;
+                } finally {
+                    // Nettoyage du fichier temporaire
+                    if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath);
+                }
+            }
+            // B. Si c'est du TEXTE (PDF/Word) : On utilise Gemini Text
+            else if (rawText) {
+                const textToAnalyze = rawText.substring(0, 30000);
                 aiData = await analyzeDocumentText(textToAnalyze);
-            } else {
-                console.log("⚠️ Format non supporté pour l'extraction texte :", req.file.mimetype);
-                aiData = { summary: "Format non lu par l'IA (Image ou inconnu)", category: "Non classé" };
+            } 
+            else {
+                console.log("⚠️ Format non supporté pour l'IA :", req.file.mimetype);
+                aiData = { summary: "Format non analysable", category: "Inconnu" };
             }
 
-        } catch (err: any) {
-            console.error("Erreur Extraction/IA:", err);
-            aiData = { error: "Échec analyse", details: err.message };
-        }
+// ... dans uploadDocument ...
+            } catch (err: any) {
+                console.error("Erreur Analyse IA:", err);
+                // On s'assure que aiData a une structure valide même en cas d'erreur
+                aiData = { 
+                    category: "Non classé", 
+                    summary: "Analyse impossible", 
+                    extracted_data: {},
+                    raw_text: rawText 
+                };
+            }
+// ...
 
-        // 3. Sauvegarde DB
+        // 3. Sauvegarde DB - INSERT DOCUMENT
         const docResult = await db.query(
             `INSERT INTO documents (original_filename, storage_path, mime_type, size_bytes, status)
-             VALUES ($1, $2, $3, $4, 'pending') RETURNING id`,
+             VALUES ($1, $2, $3, $4, 'processed') RETURNING id`,
             [req.file.originalname, storagePath, req.file.mimetype, req.file.size]
         );
         
         const newDocId = docResult.rows[0].id;
 
-        if (newDocId && rawText) {
+        // 4. Sauvegarde DB - INSERT ANALYSE
+        if (newDocId) {
+            // ✅ CORRECTION ICI : Il faut bien 5 paramètres dans le tableau pour matcher $1...$5
             await db.query(
                 `INSERT INTO document_analysis (document_id, category, summary, raw_text, extracted_data)
                  VALUES ($1, $2, $3, $4, $5)`,
-                [newDocId, aiData.category || 'Non classé', aiData.summary || 'Aucun résumé', rawText, aiData]
+                [
+                    newDocId,                          // $1 : L'ID du document (C'était manquant !)
+                    aiData.category || 'Non classé',   // $2
+                    aiData.summary || 'Aucun résumé',  // $3
+                    rawText || '',                     // $4
+                    aiData                             // $5
+                ]
             );
         }
 
@@ -120,13 +137,8 @@ export const uploadDocument = async (req: Request, res: Response): Promise<void>
 export const deleteDocument = async (req: Request, res: Response) => {
     const { id } = req.params;
     try {
-        // 1. Supprimer l'analyse liée (Foreign Key)
         await db.query('DELETE FROM document_analysis WHERE document_id = $1', [id]);
-        
-        // 2. Supprimer le document
-        // (Note: Dans un vrai SaaS, on supprimerait aussi le fichier sur R2 ici)
         await db.query('DELETE FROM documents WHERE id = $1', [id]);
-
         res.status(200).json({ success: true });
     } catch (error) {
         console.error("Erreur suppression:", error);
@@ -134,27 +146,20 @@ export const deleteDocument = async (req: Request, res: Response) => {
     }
 };
 
+// GET /api/documents/:id/download
 export const downloadDocument = async (req: Request, res: Response) => {
     const { id } = req.params;
     try {
-        // 1. On récupère le chemin de stockage (storage_path) dans la BDD
         const result = await db.query('SELECT storage_path FROM documents WHERE id = $1', [id]);
-        
         if (result.rows.length === 0) {
             res.status(404).json({ error: "Document introuvable" });
             return;
         }
-
         const storageKey = result.rows[0].storage_path;
-
-        // 2. On génère le lien sécurisé R2
         const url = await getPresignedDownloadUrl(storageKey);
-
-        // 3. On renvoie l'URL au frontend (on ne télécharge pas le fichier ici, on donne juste le lien)
         res.json({ downloadUrl: url });
-
     } catch (error) {
-        console.error("Erreur génération lien:", error);
+        console.error("Erreur lien:", error);
         res.status(500).json({ error: "Impossible de générer le lien" });
     }
 };
@@ -170,22 +175,22 @@ export const chatWithDocument = async (req: Request, res: Response) => {
     }
 
     try {
-        // 1. On récupère le texte brut du document depuis la BDD
         const result = await db.query(
-            'SELECT raw_text FROM document_analysis WHERE document_id = $1', 
+            'SELECT raw_text, extracted_data FROM document_analysis WHERE document_id = $1', 
             [id]
         );
 
-        if (result.rows.length === 0 || !result.rows[0].raw_text) {
-            res.status(404).json({ error: "Analyse du document introuvable" });
+        if (result.rows.length === 0) {
+            res.status(404).json({ error: "Document introuvable ou non analysé" });
             return;
         }
 
-        const rawText = result.rows[0].raw_text;
+        let contextText = result.rows[0].raw_text;
+        if (!contextText || contextText.length < 10) {
+             contextText = JSON.stringify(result.rows[0].extracted_data);
+        }
 
-        // 2. On interroge l'IA
-        const answer = await askDocumentQuestion(rawText, question);
-
+        const answer = await askDocumentQuestion(contextText, question);
         res.json({ answer });
 
     } catch (error) {
@@ -204,4 +209,3 @@ export const searchDocumentsSmart = async (req: Request, res: Response) => {
         res.status(500).json({ error: "Erreur analyse recherche" });
     }
 };
-

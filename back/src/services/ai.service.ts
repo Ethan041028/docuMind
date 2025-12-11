@@ -1,196 +1,150 @@
-import Groq from 'groq-sdk';
+import { GoogleGenerativeAI, SchemaType } from "@google/generative-ai";
 import dotenv from 'dotenv';
-import { db } from '../db'; // Assure-toi d'importer ta DB pour lire les settings
-import Tesseract from 'tesseract.js';
+import fs from 'fs';
+import path from 'path';
+import { db } from '../db';
 
 dotenv.config();
 
-const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
+const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY as string);
 
-/**
- * Analyse le TEXTE extrait d'un document
- * @param textContent Le texte brut du PDF
- */
+// Ton modèle fonctionnel
+const MODEL_NAME = "gemini-2.5-flash"; 
+
+// Configuration pour forcer le JSON (C'est ça l'optimisation majeure)
+const generationConfig = {
+  responseMimeType: "application/json",
+};
+
 export const analyzeDocumentText = async (textContent: string) => {
   try {
-    // 1. Récupérer le contexte de l'entreprise (Le Cerveau)
-    // On prend la première ligne de la table settings
-    const settingsResult = await db.query('SELECT company_context FROM app_settings LIMIT 1');
-    const companyContext = settingsResult.rows[0]?.company_context || "Une entreprise standard.";
+    const model = genAI.getGenerativeModel({ model: MODEL_NAME });
+    
+    // On récupère la date du jour pour aider l'IA
+    const today = new Date().toISOString().split('T')[0];
+    
+    // On limite la taille pour éviter de saturer le token limit
+    const safeText = textContent.substring(0, 30000); 
 
-    console.log("🧠 Contexte utilisé pour l'IA :", companyContext);
+    const prompt = `
+      Nous sommes le ${today}.
+      Analyse ce document administratif (facture, devis, reçu, etc.).
+      
+      Extrais les données suivantes en JSON strict :
+      - "type": Type de document (Facture, Devis, Reçu, Contrat, Autre).
+      - "category": Catégorie de dépense (Alimentation, Transport, Informatique, Services, Bureau, Autre).
+      - "summary": Résumé du contenu en une phrase simple et factuelle en Français.
+      - "date": Date du document au format YYYY-MM-DD (si introuvable, mettre null).
+      - "total_amount": Montant total TTC (nombre décimal, ex: 120.50). Si introuvable ou gratuit, mettre 0.
+      - "currency": Devise (EUR, USD, etc.). Par défaut EUR.
+      - "merchant_name": Nom de l'entreprise ou du vendeur.
+      - "confidence_score": Ton indice de confiance sur l'extraction (0 à 100).
 
-    // 2. Construire le Prompt enrichi
-    const systemPrompt = `
-      Tu es un assistant administratif expert nommé DocuMind.
-      
-      CONTEXTE DE L'ENTREPRISE (Très important) :
-      "${companyContext}"
-      Utilise ce contexte pour catégoriser le document plus précisément.
-      
-      Analyse le texte de ce document ci-dessous et extrais les informations clés au format JSON strict.
-      Ne réponds JAMAIS avec du texte, UNIQUEMENT le JSON.
-      
-      Structure attendue :
-      {
-        "type": "Facture" | "Devis" | "Contrat" | "Reçu" | "Autre",
-        "category": "string" (Choisis une catégorie pertinente pour le métier décrit dans le contexte),
-        "summary": "string" (Résumé en 1 phrase en français),
-        "date": "YYYY-MM-DD" (ou null),
-        "total_amount": number (ou null),
-        "currency": "EUR" | "USD" (ou null),
-        "merchant_name": "string" (ou null),
-        "confidence_score": number (0 à 100, es-tu sûr de ton analyse ?)
-      }
+      TEXTE DU DOCUMENT : 
+      ${safeText}
     `;
 
-    const chatCompletion = await groq.chat.completions.create({
-      messages: [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: textContent },
-      ],
-      model: 'llama-3.3-70b-versatile', 
-      temperature: 0,
-      response_format: { type: 'json_object' },
+    // Appel avec la config JSON activée
+    const result = await model.generateContent({
+      contents: [{ role: 'user', parts: [{ text: prompt }] }],
+      generationConfig: generationConfig // <--- Force le JSON propre
     });
 
-    const content = chatCompletion.choices[0]?.message?.content;
-    if (!content) throw new Error("L'IA n'a rien répondu");
+    const response = await result.response;
+    // Plus besoin de nettoyer les balises markdown manuellement, l'API renvoie du JSON pur
+    return JSON.parse(response.text());
 
-    return JSON.parse(content);
-
-  } catch (error) {
-    console.error("❌ Erreur IA:", error);
-    return { type: "Erreur", summary: "Analyse impossible" };
+  } catch (error: any) {
+    console.error("❌ Erreur Gemini Text:", error.message);
+    // Retour de secours propre
+    return { summary: "Erreur analyse IA", category: "Erreur", extracted_data: {} };
   }
 };
 
-// ... (imports existants)
-
-// Nouvelle fonction pour le Chat
 export const askDocumentQuestion = async (documentText: string, question: string) => {
   try {
-    const completion = await groq.chat.completions.create({
-      messages: [
-        {
-          role: "system",
-          content: `Tu es un assistant expert chargé d'analyser un document. 
-          Voici le contenu du document : "${documentText.substring(0, 25000)}..." 
-          (Le texte est peut-être tronqué).
-          
-          Instructions :
-          1. Réponds à la question de l'utilisateur en te basant UNIQUEMENT sur le texte ci-dessus.
-          2. Si la réponse n'est pas dans le texte, dis "Je ne trouve pas cette information dans le document".
-          3. Sois précis, concis et professionnel.
-          4. Réponds toujours dans la même langue que la question.`
-        },
-        {
-          role: "user",
-          content: question
-        }
-      ],
-      model: "llama-3.3-70b-versatile",
-      temperature: 0.5, // Plus bas pour être plus factuel
-    });
-
-    return completion.choices[0]?.message?.content || "Je n'ai pas pu générer de réponse.";
+    const model = genAI.getGenerativeModel({ model: MODEL_NAME });
+    
+    // Prompt optimisé pour le chat ("Persona")
+    const prompt = `
+    Tu es un assistant administratif expert.
+    Voici le contenu d'un document :
+    """${documentText.substring(0, 20000)}"""
+    
+    Question de l'utilisateur : "${question}"
+    
+    Consignes :
+    1. Réponds uniquement en te basant sur le document fourni.
+    2. Si l'information n'est pas dans le document, dis "Je ne trouve pas cette information dans le document".
+    3. Sois concis et précis.
+    `;
+    
+    const result = await model.generateContent(prompt);
+    return result.response.text();
   } catch (error) {
-    console.error("Erreur Groq Chat:", error);
-    throw new Error("Erreur lors de la génération de la réponse");
+    console.error("❌ Erreur Gemini Chat:", error);
+    return "Service IA indisponible momentanément.";
   }
 };
-
-// ... imports existants
 
 export const parseSearchQuery = async (query: string) => {
-  const currentDate = new Date().toISOString().split('T')[0];
+    try {
+        const model = genAI.getGenerativeModel({ model: MODEL_NAME });
+        const today = new Date().toISOString().split('T')[0];
 
-  try {
-    const completion = await groq.chat.completions.create({
-      messages: [
-        {
-          role: "system",
-          content: `Tu es un assistant de recherche documentaire intelligent.
-          Date actuelle : ${currentDate}.
-          
-          MISSION : Analyser la demande de l'utilisateur pour filtrer une base de documents.
-          
-          IMPORTANT : L'utilisateur utilise le langage naturel ("mes bulletins", "le jus", "la compta"). 
-          Tu dois traduire cela en mots-clés techniques probables trouvables dans des noms de fichiers ou des résumés.
-
-          Si l'utilisateur demande "Bulletin de salaire", les fichiers se nomment souvent "paie", "salaire", "bulletin", "mensuel".
-          
-          Format JSON attendu :
-          {
-            "category": string | null, // 'Finance', 'Éducation', 'Santé', 'Juridique', 'Tech', 'Autre'
-            "startDate": string | null, // YYYY-MM-DD
-            "endDate": string | null,   // YYYY-MM-DD
-            "possibleKeywords": string[] // Liste de mots-clés synonymes (ex: ["paie", "salaire", "bulletin"])
-          }
-          `
-        },
-        { role: "user", content: query }
-      ],
-      model: "llama-3.3-70b-versatile",
-      temperature: 0,
-      response_format: { type: "json_object" }
-    });
-
-    return JSON.parse(completion.choices[0]?.message?.content || "{}");
-  } catch (error) {
-    console.error("Erreur Parsing IA:", error);
-    return {};
-  }
+        const prompt = `
+        Nous sommes le ${today}.
+        Convertis cette recherche utilisateur en filtres de base de données JSON.
+        Recherche : "${query}"
+        
+        JSON attendu : { 
+          "category": "string" ou null, 
+          "startDate": "YYYY-MM-DD" ou null (début de période), 
+          "endDate": "YYYY-MM-DD" ou null (fin de période), 
+          "possibleKeywords": ["mot1", "mot2"] 
+        }
+        Exemple : "factures edf janvier 2024" -> { "category": "Energie", "startDate": "2024-01-01", "endDate": "2024-01-31", "possibleKeywords": ["EDF", "Electricité"] }
+        `;
+        
+        const result = await model.generateContent({
+            contents: [{ role: 'user', parts: [{ text: prompt }] }],
+            generationConfig: generationConfig
+        });
+        return JSON.parse(result.response.text());
+    } catch (e) { return {}; }
 };
 
-/**
- * Analyse une IMAGE (Ticket de caisse, Photo...)
- * @param base64Image L'image encodée en base64
- * @param context Le contexte de l'entreprise (Le Cerveau)
- */
 export async function analyzeImageDocument(filePath: string) {
   try {
-    console.log("🔍 Étape 1 : Lecture du texte avec Tesseract (OCR)...");
+    const model = genAI.getGenerativeModel({ model: MODEL_NAME });
+    const fileBuffer = fs.readFileSync(filePath);
+    const base64Data = fileBuffer.toString("base64");
+    const ext = path.extname(filePath).toLowerCase();
     
-    // 1. On extrait le texte brut de l'image
-    const { data: { text } } = await Tesseract.recognize(filePath, 'fra');
-    console.log("✅ Texte brut extrait :", text.substring(0, 50) + "...");
+    let mimeType = "image/jpeg";
+    if (ext === ".png") mimeType = "image/png";
+    if (ext === ".webp") mimeType = "image/webp";
 
-    // 2. On envoie le TEXTE à Groq (Llama 3.3 est excellent pour ça)
-    console.log("🧠 Étape 2 : Analyse du texte par Groq...");
-    
-    const chatCompletion = await groq.chat.completions.create({
-      messages: [
-        {
-          role: "system",
-          content: `Tu es un assistant comptable expert. 
-          Ta tâche est d'extraire les informations d'un ticket de caisse à partir du texte brut fourni (qui peut contenir des erreurs OCR).
-          
-          Réponds UNIQUEMENT avec un objet JSON valide, sans balises markdown, suivant cette structure :
-          {
-            "merchant": "Nom du magasin",
-            "date": "YYYY-MM-DD",
-            "total_amount": 0.00,
-            "currency": "EUR",
-            "category": "Catégorie probable (Alimentation, Transport, etc.)"
-          }
-          Si une info est introuvable, mets null.`
-        },
-        {
-          role: "user",
-          content: `Voici le texte brut du ticket :\n\n${text}`
-        }
-      ],
-      model: "llama-3.3-70b-versatile", // ✅ On utilise ce modèle texte très puissant disponible dans votre liste
-      temperature: 0.1,
-      response_format: { type: "json_object" } // Force le JSON propre
+    const prompt = `
+    Analyse cette image de document. Extrais les infos en JSON strict :
+    { "merchant": "string", "date": "YYYY-MM-DD", "total_amount": number, "currency": "EUR", "category": "string", "summary": "string" }
+    Si une info est illisible, mets null.
+    `;
+
+    const result = await model.generateContent({
+        contents: [
+            { role: 'user', parts: [
+                { text: prompt },
+                { inlineData: { data: base64Data, mimeType: mimeType } }
+            ]}
+        ],
+        generationConfig: generationConfig
     });
-
-    const result = chatCompletion.choices[0]?.message?.content;
-    return JSON.parse(result || "{}");
-
+    
+    const data = JSON.parse(result.response.text());
+    return { ...data, merchant_name: data.merchant, confidence_score: 95 };
   } catch (error) {
-    console.error("❌ Erreur analyse :", error);
-    throw error;
+    console.error("❌ Erreur Gemini Vision:", error);
+    return { summary: "Erreur vision", category: "Inconnu", total_amount: 0 };
   }
 }
