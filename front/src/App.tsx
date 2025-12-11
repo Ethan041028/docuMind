@@ -6,6 +6,7 @@ import {
 import { DocumentCard } from './components/DocumentCard';
 import { DocumentPanel } from './components/DocumentPanel';
 import { DocumentService, type Document, type UploadResponse, type AiFilter } from './services/document.service';
+import { SettingsPanel } from './components/SettingsPanel';
 
 function App() {
   // --- ÉTATS GLOBAUX ---
@@ -14,6 +15,7 @@ function App() {
   const [result, setResult] = useState<UploadResponse | null>(null);
   const [documents, setDocuments] = useState<Document[]>([]);
   const [selectedDoc, setSelectedDoc] = useState<Document | null>(null);
+  const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   
   // --- ÉTATS RECHERCHE & NAVIGATION ---
   const [searchTerm, setSearchTerm] = useState('');
@@ -192,8 +194,11 @@ function App() {
         </div>
 
         <div className="mt-auto p-4 border-t border-slate-100">
-          <button className="flex items-center gap-3 text-sm text-slate-500 hover:text-slate-800 transition-colors">
-            <Settings size={18} /> Paramètres
+          <button 
+            onClick={() => setIsSettingsOpen(true)} // <--- CLIC ICI
+            className="flex items-center gap-3 text-sm text-slate-500 hover:text-slate-800 transition-colors w-full"
+          >
+            <Settings size={18} /> Paramètres IA
           </button>
         </div>
       </aside>
@@ -253,7 +258,7 @@ function App() {
             <section className="bg-white rounded-2xl border border-dashed border-slate-300 p-6 flex flex-col items-center justify-center text-center hover:border-blue-400 transition-colors group shadow-sm">
               {!result && !loading ? (
                 <>
-                  <input type="file" id="upload" className="hidden" onChange={handleFileChange} accept=".pdf" />
+                  <input type="file" id="upload" className="hidden" onChange={handleFileChange} accept=".pdf, .docx, .txt, .jpg, .jpeg, .png, .webp" />
                   <label htmlFor="upload" className="cursor-pointer w-full h-full flex flex-col items-center gap-3">
                     <div className="bg-blue-50 text-blue-600 p-3 rounded-full group-hover:scale-110 transition-transform">
                       <UploadCloud size={24} />
@@ -356,6 +361,12 @@ function App() {
         doc={selectedDoc} 
         onClose={() => setSelectedDoc(null)} 
         onDelete={handleDeleteDocument}
+      />
+
+      {/* LE NOUVEAU PANNEAU */}
+      <SettingsPanel 
+        isOpen={isSettingsOpen} 
+        onClose={() => setIsSettingsOpen(false)} 
       />
     </div>
   );

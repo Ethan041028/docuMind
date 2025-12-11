@@ -1,8 +1,9 @@
 import { Request, Response } from 'express';
 import { db } from '../db';
 import { uploadFileToR2, getPresignedDownloadUrl } from '../services/storage.service';
-import { analyzeDocumentText, askDocumentQuestion, parseSearchQuery } from '../services/ai.service';
-const pdf = require('pdf-extraction'); // Utilisation de require pour pdf-extraction
+import { analyzeDocumentText, analyzeImageDocument, askDocumentQuestion, parseSearchQuery } from '../services/ai.service';
+const mammoth = require('mammoth'); 
+const pdf = require('pdf-extraction'); 
 
 // GET /api/documents
 export const getDocuments = async (req: Request, res: Response) => {
@@ -38,16 +39,52 @@ export const uploadDocument = async (req: Request, res: Response): Promise<void>
         let aiData: any = {};
         let rawText = "";
 
-        if (req.file.mimetype === 'application/pdf') {
-            try {
+        try {
+            // CAS 1 : C'est un PDF
+            if (req.file.mimetype === 'application/pdf') {
                 const data = await pdf(req.file.buffer);
                 rawText = data.text;
-                const textToAnalyze = rawText.substring(0, 15000);
-                aiData = await analyzeDocumentText(textToAnalyze);
-            } catch (err: any) {
-                console.error("Erreur IA:", err);
-                aiData = { error: "Échec analyse", details: err.message };
+            } 
+            // CAS 2 : C'est un WORD (.docx)
+            else if (req.file.mimetype === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document') {
+                const result = await mammoth.extractRawText({ buffer: req.file.buffer });
+                rawText = result.value;
+                console.log("📝 Texte extrait du Word :", rawText.substring(0, 100) + "...");
             }
+            // CAS 3 : Autres formats (Texte brut, Markdown...)
+            else if (req.file.mimetype === 'text/plain' || req.file.mimetype === 'text/markdown') {
+                rawText = req.file.buffer.toString('utf-8');
+            }
+
+            // CAS 4 : C'est une IMAGE (JPG, PNG, WEBP)
+            else if (req.file.mimetype.startsWith('image/')) {
+                console.log("📸 Image détectée, envoi au modèle Vision...");
+                
+                // 1. Convertir le buffer en Base64
+                const base64Image = `data:${req.file.mimetype};base64,${req.file.buffer.toString('base64')}`;
+                
+                // 2. Appel Spécial Vision
+                aiData = await analyzeImageDocument(base64Image);
+                
+                // Note : On n'a pas de "texte brut" pour les images (sauf si on faisait de l'OCR avant).
+                // Pour l'instant, on stockera juste le résumé dans raw_text pour le chat.
+                rawText = `[Analyse Vision] ${aiData.summary} - Montant : ${aiData.total_amount}`;
+            }
+
+            // Si on a réussi à extraire du texte
+            if (rawText) {
+                // On tronque pour éviter de faire exploser le prompt (max 15k caractères)
+                const textToAnalyze = rawText.substring(0, 15000);
+                // On lance l'analyse IA (avec le contexte "Cerveau" qu'on a codé avant)
+                aiData = await analyzeDocumentText(textToAnalyze);
+            } else {
+                console.log("⚠️ Format non supporté pour l'extraction texte :", req.file.mimetype);
+                aiData = { summary: "Format non lu par l'IA (Image ou inconnu)", category: "Non classé" };
+            }
+
+        } catch (err: any) {
+            console.error("Erreur Extraction/IA:", err);
+            aiData = { error: "Échec analyse", details: err.message };
         }
 
         // 3. Sauvegarde DB
@@ -167,3 +204,4 @@ export const searchDocumentsSmart = async (req: Request, res: Response) => {
         res.status(500).json({ error: "Erreur analyse recherche" });
     }
 };
+

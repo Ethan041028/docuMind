@@ -3,6 +3,7 @@ import cors from 'cors';
 import helmet from 'helmet';
 import dotenv from 'dotenv';
 import documentRoutes from './routes/document.routes';
+import settingsRoutes from './routes/settings.routes';
 import { db } from './db';
 
 dotenv.config();
@@ -16,6 +17,7 @@ app.use(express.json());
 
 // Montage des routes RESTful
 app.use('/api/documents', documentRoutes);
+app.use('/api/settings', settingsRoutes);
 
 app.get('/', async (req, res) => {
     res.json({ status: 'API DocuMind en ligne 🚀' });
